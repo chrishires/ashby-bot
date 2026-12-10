@@ -30,6 +30,22 @@ TITLE_RE = re.compile(
     re.IGNORECASE
 )
 
+PM_RE = re.compile(
+    r"\b("
+    # "Data Product Manager", "ML Product Owner", "AI Product Lead"
+    r"(data|analytics|ml|ai|machine\s+learning|decision|forecasting|insights|measurement|experimentation)\s+products?\s+(manager|owner|lead|director|head)"
+    # "Head of Data Products", "Director, Analytics Products"
+    r"|(head|director|vp|vice\s+president)\s*,?\s*(of\s+)?(data|analytics|ml|ai|machine\s+learning)\s+products?"
+    # "Product Manager, Data Platform", "Senior Product Manager - ML"
+    r"|product\s+(manager|owner|lead|management)\b.{0,60}\b(data|analytics|ml|ai|machine\s+learning|forecast\w*|decision|insights|measurement|experimentation|personalization|recommend\w*|ranking)"
+    # "Data & Analytics Product Manager", "AI/ML Technical Product Manager"
+    r"|(data|analytics|ml|ai|machine\s+learning)\b.{0,40}\bproduct\s+(manager|owner|lead|management)"
+    # "Director of Product, Data", "VP Product - AI"
+    r"|(director|head|vp|vice\s+president)\s+(of\s+)?product\b.{0,60}\b(data|analytics|ml|ai|machine\s+learning)"
+    r")",
+    re.IGNORECASE
+)
+
 @dataclass(frozen=True)
 class JobHit:
     slug: str
@@ -48,18 +64,25 @@ def load_boards() -> List[str]:
             boards.append(s)
     return boards
 
-def load_state() -> Set[str]:
+def load_state() -> Tuple[Set[str], Dict[str, str]]:
     if not STATE_FILE.exists():
-        return set()
+        return set(), {}
     try:
         obj = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         seen = obj.get("seen", [])
-        return set(seen) if isinstance(seen, list) else set()
+        published = obj.get("published", {})
+        return (
+            set(seen) if isinstance(seen, list) else set(),
+            published if isinstance(published, dict) else {},
+        )
     except Exception:
-        return set()
+        return set(), {}
 
-def save_state(seen: Set[str]) -> None:
-    STATE_FILE.write_text(json.dumps({"seen": sorted(seen)}, indent=2), encoding="utf-8")
+def save_state(seen: Set[str], published: Dict[str, str]) -> None:
+    STATE_FILE.write_text(
+        json.dumps({"seen": sorted(seen), "published": published}, indent=2),
+        encoding="utf-8",
+    )
 
 def fetch_jobs_for_board(slug: str) -> List[dict]:
     url = ASHBY_URL.format(slug=slug)
@@ -178,9 +201,13 @@ def is_recently_updated(job: dict) -> bool:
         return False
 
 
-def find_new_hits(boards: List[str], seen: Set[str]) -> Tuple[List[JobHit], Set[str]]:
+def find_new_hits(
+    boards: List[str], seen: Set[str], published: Dict[str, str]
+) -> Tuple[List[JobHit], Set[str], Dict[str, str]]:
     hits: List[JobHit] = []
     new_seen: Set[str] = set(seen)
+    new_published: Dict[str, str] = dict(published)
+    reposts = 0
 
     boards_total = len(boards)
     boards_ok = 0
@@ -208,22 +235,33 @@ def find_new_hits(boards: List[str], seen: Set[str]) -> Tuple[List[JobHit], Set[
             jid = job.get("id") or job.get("_id") or job.get("jobId") or job.get("requisitionId")
             key_id = f"id:{jid}" if jid else None
 
-            # ---- global dedupe ----
-            already_seen = key_url in new_seen or (key_id and key_id in new_seen)
-            if already_seen and not is_recently_updated(job):
-                continue
+            published_at = job.get("publishedAt") or ""
 
-            # mark as seen immediately (even if it doesn't match DS)
-            new_seen.add(key_url)
-            if key_id:
-                new_seen.add(key_id)
+            # ---- dedupe, with repost detection ----
+            already_seen = key_url in new_seen or (key_id and key_id in new_seen)
+            if already_seen:
+                prev = new_published.get(key_url)
+                if prev is None:
+                    # Legacy entry with no recorded date: record it silently
+                    new_published[key_url] = published_at
+                    continue
+                if not published_at or published_at == prev:
+                    continue
+                # publishedAt changed for a known URL: treat as a repost
+                new_published[key_url] = published_at
+                reposts += 1
+            else:
+                new_seen.add(key_url)
+                if key_id:
+                    new_seen.add(key_id)
+                new_published[key_url] = published_at
 
             # ---- DS title filter ----
             title = (job.get("title") or "").strip()
             if not title:
                 continue
 
-            if not TITLE_RE.search(title):
+            if not (TITLE_RE.search(title) or PM_RE.search(title)):
                 continue
 
             ds_titles_unseen += 1  # passed title filter; now apply geo filter
@@ -251,9 +289,10 @@ def find_new_hits(boards: List[str], seen: Set[str]) -> Tuple[List[JobHit], Set[
     print(f"New DS-title matches (unseen): {ds_titles_unseen}")
     print(f"  - Dropped by geo filter: {ds_titles_non_us}")
     print(f"  - Emailed as hits: {new_hits}")
-
+    print(f"  - Reposts detected (publishedAt changed): {reposts}")
+    
     hits.sort(key=lambda x: (x.updated_at or "", x.slug, x.title), reverse=True)
-    return hits, new_seen
+    return hits, new_seen, new_published
 
 def send_email(subject: str, body: str) -> None:
     gmail_user = os.environ["GMAIL_USER"]
@@ -289,14 +328,14 @@ def main():
     boards = load_boards()
     print("Boards loaded:", len(boards))
 
-    seen = load_state()
+    seen, published = load_state()
     print("Loaded state size:", len(seen))
 
     if not boards:
         print("No boards found. boards.txt is empty.")
         return
 
-    hits, new_seen = find_new_hits(boards, seen)
+    hits, new_seen, new_published = find_new_hits(boards, seen, published)
     print("New state size:", len(new_seen))
 
     if hits:
@@ -307,7 +346,7 @@ def main():
     else:
         print("No new matching jobs.")
 
-    save_state(new_seen)
+    save_state(new_seen, new_published)
     print("Saved state size:", len(new_seen))
 
 if __name__ == "__main__":

@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 .env
 state_seen.json
+
+# pixi environments
+.pixi/*
+!.pixi/config.toml

@@ -1,0 +1,14 @@
+[workspace]
+authors = ["Chris Hires <chrishires@gmail.com>"]
+channels = ["conda-forge"]
+name = "ashby-bot"
+platforms = ["osx-arm64"]
+version = "0.1.0"
+
+[tasks]
+poll = "python scripts/poll_and_email.py"
+discover = "python scripts/discover_boards.py"
+
+[dependencies]
+python = "3.11.*"
+requests = ">=2.34.2,<3"
